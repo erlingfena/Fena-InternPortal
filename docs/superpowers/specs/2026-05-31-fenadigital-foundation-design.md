@@ -85,7 +85,7 @@ User (apps/accounts/models.py)
 ├── role: 'admin' | 'consultant' | 'customer'
 ├── is_active (bool)
 ├── hourly_rate (Decimal(8,2), nullable; consultants only)
-├── contact_id (FK Contact, nullable; required iff role='customer')
+├── contact (OneToOne Contact, nullable; required iff role='customer')
 ├── language: 'en'    # reserved field for future i18n
 ├── notification_preferences (jsonb, default {})
 ├── password (hashed; Argon2id chain)
@@ -93,7 +93,7 @@ User (apps/accounts/models.py)
 └── 2FA fields (provided by django-otp)
 ```
 
-Constraint: `role='customer' ⇔ contact_id IS NOT NULL` (DB CHECK).
+Constraint: `role='customer' ⇔ contact_id IS NOT NULL` (DB CHECK). The relationship is owned on `User` (one OneToOne field, no duplicate on `Contact`); reverse access from `Contact` is `contact.user`.
 
 ### 3.2 Auth mechanics
 
@@ -119,7 +119,7 @@ Constraint: `role='customer' ⇔ contact_id IS NOT NULL` (DB CHECK).
 ### 3.4 Invite-only customer onboarding
 
 1. Staff opens a Contact in admin → toggles "portal access" → assigns role=customer
-2. System creates `User(is_active=False)` + `Invitation(token, expires_at=now+24h)`
+2. System creates `User(is_active=False, role='customer', contact=<that contact>)` + `Invitation(token, expires_at=now+24h)`
 3. Email goes out with one-time link `https://app/invite/<token>`
 4. Customer opens link → sets password → User activates → logs in
 5. Re-invite invalidates the previous token
@@ -182,7 +182,6 @@ Contact (apps/customers/models.py)
 ├── phone (nullable)
 ├── role_label                    # free text e.g. "CTO", "Accounts"
 ├── is_primary (bool)
-├── portal_user (OneToOne User, nullable)
 ├── anonymized_at (nullable)
 ├── created_at, updated_at
 
@@ -202,7 +201,7 @@ Activity (apps/customers/models.py)
 - `Contact.is_primary`: partial unique index `WHERE is_primary` per customer ⇒ exactly one primary
 - Cannot hard-delete a Customer that has any Contract / Project / Invoice / TimeEntry / Ticket. Must anonymize.
 - **Anonymization on Customer**: name → `[Erased]`, billing fields cleared, notes purged, all Activity bodies redacted; row remains for FK integrity with retained accounting records.
-- **Anonymization on Contact**: full_name → `[Erased]`, email/phone nulled, portal_user deactivated.
+- **Anonymization on Contact**: full_name → `[Erased]`, email/phone nulled; linked portal user (`contact.user`, if any) deactivated.
 
 ### 4.3 API (staff)
 
@@ -353,7 +352,7 @@ NotificationLog (apps/notifications/models.py)
 
 ### 5.6 Common conventions
 
-- `BaseModel(TimeStampedModel)`: UUID PK, `created_at`, `updated_at` — every model inherits
+- `BaseModel`: abstract Django model providing UUID primary key, `created_at`, `updated_at`. Every concrete model inherits.
 - Money as `Decimal(12, 2)` — never float
 - All datetimes UTC in DB; serialized as ISO-8601 with `Z`
 - Pagination: `?page=&page_size=` (default 25, max 100); cursor pagination reserved for high-volume modules later
