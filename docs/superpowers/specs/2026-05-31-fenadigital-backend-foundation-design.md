@@ -1,8 +1,9 @@
-# FenaDigital Backend — Foundation Slice Design
+# FenaDigital — Backend Foundation Slice Design
 
 **Date:** 2026-05-31
-**Scope:** Foundation slice only — architecture, deployment, auth/users/roles, customers/contacts, and the cross-cutting services (audit log, document storage, notifications, background jobs) that every later module will rely on.
-**Out of scope (later slices, each with their own spec):** contracts, projects, tasks, time tracking, ticketing, invoicing, expenses, reporting/dashboards.
+**Scope:** Backend only. Django + DRF API, auth/users/roles, customers/contacts, and the cross-cutting backend services (audit log, document storage, notifications, background jobs, i18n) that every later module will rely on. Exposes a typed OpenAPI 3 schema for the frontend.
+**Companion slice:** the React + shadcn frontend foundation is its own spec — `2026-05-31-fenadigital-frontend-foundation-design.md` — and depends on this slice's API contract.
+**Out of scope (later backend slices, each with their own spec):** contracts, projects, tasks, time tracking, ticketing, invoicing, expenses, reporting/dashboards.
 **Source spec:** `fenadigital-backend-spec.md`
 
 ---
@@ -12,18 +13,16 @@
 | Decision | Choice | Notes |
 |---|---|---|
 | Tenancy | Single-tenant (FenaDigital only) | No tenant_id column needed |
-| Backend stack | Django 5 + DRF + PostgreSQL 16 + Celery + Redis 7 + Python 3.12 | |
-| Frontend stack | **Vite + React 18 + TypeScript + Tailwind v3 + shadcn/ui** | Single React app, role-based routing; replaces Django admin |
-| Backend hosting | Managed PaaS in EU — default **Fly.io Frankfurt** | Render Frankfurt as one-line swap |
-| Frontend hosting | **Cloudflare Pages** (EU) | Free, global CDN, GitHub-deploy |
+| Stack | Django 5 + DRF + PostgreSQL 16 + Celery + Redis 7 + Python 3.12 | |
+| Hosting | Managed PaaS in EU — default **Fly.io Frankfurt** | Render Frankfurt as one-line swap |
 | Object storage | **Cloudflare R2** (S3-compatible, EU) | django-storages; B2 as alternative |
 | Email | **Postmark EU** | via django-anymail; SES as alternative |
-| API style | REST (DRF) | OpenAPI 3 schema via drf-spectacular → typed TS client |
-| Design system | **shadcn/ui** (everywhere we build UI) | Tailwind v3, Radix primitives, lucide-react icons |
-| Auth | Session cookies (HttpOnly, Secure, SameSite=Lax) | Shared parent domain so frontend and API exchange cookies |
+| API style | REST (DRF), OpenAPI 3 schema via drf-spectacular | Frontend consumes the schema to generate typed client |
+| Django admin | **Disabled** | Replaced by the React frontend (its own slice) |
+| Auth | Session cookies (HttpOnly, Secure, SameSite=Lax) | Cookie domain `.fenadigital.com` so frontend on a sibling subdomain shares them |
 | 2FA | Required for admin, optional for consultant, off for customer | TOTP via django-two-factor-auth |
 | Customer onboarding | Invite-only (staff invites a Contact) | No public signup |
-| Language | Swedish + English in v1 | Django i18n on backend; react-i18next on frontend; per-user and per-customer preference |
+| Language | Swedish + English in v1 | Django i18n; per-user and per-customer preference |
 | GDPR ↔ Bokföringslagen | Invoices snapshot billing data and are retained 7y; other PII anonymizable | `anonymized_at` on Customer/Contact |
 | Audit log | Hybrid: `django-simple-history` per model + `SecurityEvent` action log | |
 
@@ -32,22 +31,17 @@
 ## 2. High-level architecture
 
 ```
-                ┌──────────────────────────────────────────┐
-                │  React SPA (Vite + shadcn/ui)            │
-                │  app.fenadigital.com                     │
-                │  Role-based routing:                     │
-                │    /staff/*    (admin + consultant)      │
-                │    /portal/*   (customer)                │
-                └──────────────┬───────────────────────────┘
-                               │ cookies on .fenadigital.com
-                               │ HTTPS, typed openapi-fetch client
+   API clients (curl, OpenAPI tooling, the future React frontend slice)
+                               │
+                               │ HTTPS, session cookies on .fenadigital.com
                                ▼
    ┌──────────────────────────────────────────┐
    │  Django + DRF API (Gunicorn)             │
    │  api.fenadigital.com                     │
    │  Apps: common, accounts, customers,      │
    │        audit, documents, notifications   │
-   │  (drf-spectacular emits OpenAPI 3 schema)│
+   │  drf-spectacular emits OpenAPI 3 schema  │
+   │  Django admin is disabled at URL level   │
    └────────────┬───────────────┬─────────────┘
                 │               │
         ┌───────▼──────┐ ┌──────▼──────┐ ┌───────────────┐
@@ -62,29 +56,24 @@
                          │  beat       │    │  email)          │
                          └─────────────┘    └──────────────────┘
 
-   React SPA hosted on Cloudflare Pages (EU). Django runs on Fly.io
-   Frankfurt. Both under .fenadigital.com so session cookies are
-   shared without CORS/preflight pain.
+   Django runs on Fly.io Frankfurt. The React frontend (separate slice)
+   will be hosted on Cloudflare Pages and use the same parent domain
+   (.fenadigital.com) so session cookies cross between them without
+   CORS/preflight pain.
 ```
 
-### Processes
+### Processes (single container image on Fly.io, different `CMD` per process)
 
-**Backend (single container image on Fly.io, different `CMD` per process)**
 - `web` — Gunicorn serving Django/DRF (API only; Django admin disabled at URL level)
 - `worker` — Celery worker (one queue in v1: `default`; `high`/`low` reserved)
 - `beat` — Celery beat scheduler
 - Release command on every deploy: `python manage.py migrate --noinput && python manage.py spectacular --file schema.yml`
 
-**Frontend (Cloudflare Pages)**
-- Built from `web/` on every push to main; preview deploys per PR
-- Static assets served from Cloudflare's EU edge
-- No SSR; pure SPA
-
 ### Environments
 
-- **local** — Docker Compose: postgres, redis, mailhog, minio (S3 emulator). Django runs on `:8000`; Vite dev server on `:5173` with proxy `/api → http://localhost:8000`. Same origin in dev, no CORS.
-- **staging** — separate Fly app for API + Cloudflare Pages preview branch for frontend, seeded data
-- **production** — Fly app for API + Cloudflare Pages main branch
+- **local** — Docker Compose: postgres, redis, mailhog, minio (S3 emulator). Django runs on `:8000`. CORS configured to allow Vite dev server on `:5173` so the frontend slice's local dev "just works".
+- **staging** — separate Fly app with seeded data
+- **production**
 
 ### Secrets
 
@@ -432,117 +421,9 @@ WeasyPrint renders a Django template; locale is activated via `with translation.
 
 ---
 
-## 6. Frontend (React + shadcn/ui)
+## 6. Repo layout
 
-The React SPA replaces Django admin as the staff UI and serves as the customer portal. One application, role-based routing.
-
-### 6.1 Stack
-
-| Concern | Choice |
-|---|---|
-| Build tool | Vite 5 |
-| Language | TypeScript (strict mode) |
-| UI framework | React 18 |
-| Component library | shadcn/ui (copied into `web/src/components/ui/`) |
-| Primitives | Radix UI (under shadcn) |
-| Styling | Tailwind CSS v3 |
-| Icons | lucide-react |
-| Routing | React Router v6 (data routers) |
-| Server state | TanStack Query v5 |
-| Forms | React Hook Form + Zod resolvers |
-| Client state | React Context; escalate to Zustand only if it's needed |
-| HTTP client | openapi-fetch (typed against the OpenAPI schema) |
-| Tables | TanStack Table v8 |
-| Charts (future dashboards) | Recharts (via shadcn's chart wrappers) |
-| i18n | react-i18next + i18next-http-backend |
-| Testing | Vitest + React Testing Library; Playwright for E2E |
-| Linting | ESLint (typescript-eslint) + Prettier |
-| Package manager | pnpm |
-
-### 6.2 Typed API contract
-
-This is how we get "shared types" without a TS backend.
-
-1. Backend: `drf-spectacular` introspects DRF viewsets/serializers and emits `schema.yml` (OpenAPI 3.0). Generated on every backend container build and committed to `web/src/api/schema.yml` for the frontend.
-2. Frontend: `openapi-typescript` consumes `schema.yml` and emits `web/src/api/types.ts` (every endpoint, request body, response body fully typed).
-3. Frontend: `openapi-fetch` is a tiny (~5kb) client that uses those types: `const { data, error } = await api.GET("/api/customers/{id}/", { params: { path: { id } } })`. The path string is autocompleted; the response is fully typed.
-4. CI gate: regenerate the schema, diff against committed copy, fail the build if drifted. Forces backend authors to refresh the frontend's view of the API in the same PR.
-
-### 6.3 Routing & role guards
-
-```
-/login                           public
-/invite/accept                   public (token-bearing)
-/password-reset, /password-reset/confirm    public
-
-/                                redirect by role: staff → /staff, customer → /portal
-
-/staff/*                         requires role in {admin, consultant}
-  /staff/customers
-  /staff/customers/:id
-  /staff/audit
-  /staff/documents
-  /staff/users          (admin only)
-  /staff/settings       (admin only)
-
-/portal/*                        requires role = customer
-  /portal/                       (overview of their Customer)
-  /portal/contacts
-  /portal/activity
-```
-
-- **Single React app**: one bundle, one deploy. Routes are split with `React.lazy` so customers don't download staff code (and vice versa). The role guard is a `<RoleRoute roles={["admin","consultant"]}>` wrapper used in route definitions; the API is the ultimate authority — guard exists only for UX.
-- **Bookmarkable URLs** everywhere; no modal-as-route anti-patterns.
-
-### 6.4 Auth integration
-
-- Backend sets a session cookie with `Domain=.fenadigital.com`, `Secure`, `HttpOnly`, `SameSite=Lax`
-- Frontend bootstrap: `GET /api/me/` on load → if 401, redirect to `/login`
-- Login flow: `POST /api/auth/login/` (with CSRF token) → if 2FA required, transition to 2FA screen → on success, refetch `/api/me/`
-- All mutations include the CSRF token via an Axios-style interceptor on openapi-fetch
-- Logout: `POST /api/auth/logout/` → clear TanStack Query cache → redirect to `/login`
-
-### 6.5 i18n on the client
-
-- `react-i18next` with two namespaces: `common` (shared) and `<route>` (per page)
-- Catalogs at `web/src/locales/<sv|en>/<namespace>.json`
-- Language resolution: `user.language` (from `/api/me/`) is the source of truth; user can change it in profile, which `PATCH /api/me/` and re-mounts the i18n provider
-- Server-rendered content (DRF error messages, email bodies) is already localized by the backend per §5.7; the frontend just displays what the server returned
-- CI gate: missing keys in either language fail the build (i18next-parser + check script)
-
-### 6.6 Styling, theming, accessibility
-
-- Tailwind config: extends shadcn's default tokens. Brand color tokens live in `web/src/styles/tokens.css` (CSS variables, light + dark). One place to change colors.
-- Dark mode supported via `class` strategy; user preference stored in localStorage + `User.theme_preference` (jsonb on `User.notification_preferences` is fine; or add a separate `User.theme` field — defer the decision)
-- Every shadcn component used as-shipped initially; deviations land in `web/src/components/ui/` with a comment explaining the reason
-- Accessibility: shadcn/Radix primitives are accessible by default. Lint rule (`eslint-plugin-jsx-a11y`) on; CI gate.
-
-### 6.7 Forms
-
-- React Hook Form for state management
-- Zod schemas for validation. Where backend has serializer validation, the frontend Zod schema mirrors it; mismatches caught when API returns a 400 with field-level errors and frontend shows them inline.
-- Long-form: shadcn `<Form>` + `<FormField>` wrappers (these are RHF integrations shadcn ships)
-- All forms have an "unsaved changes" warning on navigation (custom hook in `web/src/lib/forms/`)
-
-### 6.8 Testing
-
-- **Unit/component tests:** Vitest + React Testing Library. Co-located: `Component.tsx` next to `Component.test.tsx`.
-- **MSW (Mock Service Worker)** for mocking the API in tests; mocks are typed using the same OpenAPI types so they can't drift.
-- **E2E:** Playwright; one suite per critical flow (login + 2FA, invite accept, create customer, anonymize customer). Runs against staging on a CI cron and pre-deploy.
-- Coverage gate starts at 70%, ratchet upward.
-
-### 6.9 Deploy
-
-- Cloudflare Pages connected to GitHub repo. Build command: `pnpm install --frozen-lockfile && pnpm build` in `web/`.
-- Preview deploy per PR; production deploy on push to `main`.
-- Environment variable in Pages: `VITE_API_URL=https://api.fenadigital.com`
-- `_redirects` file ensures SPA routing (`/* /index.html 200`)
-
----
-
-## 7. Repo layout
-
-Single git repo, two top-level directories: `backend/` (Django) and `web/` (React). CI builds them independently and deploys to different targets (Fly.io / Cloudflare Pages).
+Single git repo. The backend lives at `backend/`. A sibling `web/` directory will be added by the frontend foundation slice; this slice does not write into it (except by emitting the OpenAPI schema that the frontend slice will consume).
 
 ```
 fenabackend/
@@ -553,6 +434,7 @@ fenabackend/
 │   ├── fly.toml
 │   ├── .env.example
 │   ├── manage.py
+│   ├── schema.yml                # generated by drf-spectacular on each build; committed
 │   ├── locale/                   # gettext catalogs
 │   │   ├── sv/LC_MESSAGES/django.po
 │   │   └── en/LC_MESSAGES/django.po
@@ -572,47 +454,14 @@ fenabackend/
 │   │   # later slices add: contracts, projects, time, tickets, invoicing, expenses, reporting
 │   └── tests/                    # mirrors apps/ tree + cross-cutting suites
 │
-├── web/
-│   ├── package.json              # pnpm
-│   ├── tsconfig.json             # strict
-│   ├── vite.config.ts            # proxies /api → http://localhost:8000 in dev
-│   ├── tailwind.config.ts
-│   ├── components.json           # shadcn config
-│   ├── playwright.config.ts
-│   ├── public/
-│   ├── src/
-│   │   ├── main.tsx              # bootstrap, providers
-│   │   ├── App.tsx               # router root
-│   │   ├── api/
-│   │   │   ├── schema.yml        # generated from drf-spectacular
-│   │   │   ├── types.ts          # generated from schema.yml
-│   │   │   └── client.ts         # openapi-fetch client with CSRF interceptor
-│   │   ├── routes/
-│   │   │   ├── public/{login,invite-accept,password-reset}/
-│   │   │   ├── staff/{customers,audit,documents,users,settings}/
-│   │   │   └── portal/{overview,contacts,activity}/
-│   │   ├── components/
-│   │   │   ├── ui/               # shadcn primitives
-│   │   │   └── app/              # FenaDigital-specific composites
-│   │   ├── lib/
-│   │   │   ├── auth/             # useMe, RoleRoute, CSRF
-│   │   │   ├── forms/            # unsaved-changes hook, common resolvers
-│   │   │   └── i18n/             # i18next setup
-│   │   ├── styles/
-│   │   │   ├── globals.css
-│   │   │   └── tokens.css        # brand color variables
-│   │   └── locales/
-│   │       ├── sv/{common,...}.json
-│   │       └── en/{common,...}.json
-│   ├── tests/                    # e2e (Playwright); unit tests are co-located
-│   └── _redirects                # SPA fallback for Cloudflare Pages
+├── web/                          # frontend slice (separate spec, separate plan)
 │
-├── .github/workflows/            # CI: backend lint+test, frontend lint+test, schema-drift gate
+├── .github/workflows/            # CI: backend lint+test (+ frontend gates added by that slice)
 └── docs/
     └── superpowers/specs/        # this design doc and future slice specs
 ```
 
-## 8. Module-boundary rules
+## 7. Module-boundary rules
 
 - An app may import from `common` and `accounts` freely
 - Otherwise apps talk through `services.py` facades — no reaching into another app's models from views/serializers
@@ -620,24 +469,15 @@ fenabackend/
 - Each app owns: `models.py`, `serializers.py`, `views.py`, `urls.py`, `services.py`, `tasks.py`, `tests/` (no `admin.py` — Django admin is disabled in this project)
 - The `tests/` top-level holds cross-cutting suites: `test_customer_isolation.py`, `test_audit_log_coverage.py`
 
-## 9. Testing
+## 8. Testing
 
-**Backend**
 - `pytest` + `pytest-django` + `factory_boy`
 - Per app: `tests/test_models.py`, `tests/test_api.py`, `tests/test_services.py`
 - Coverage gate starts at 70%, ratchet upward
-- CI: ruff + mypy + pytest + `manage.py makemessages --check` (fails if any user-facing string is missing from the catalog) + `manage.py spectacular --validate` (fails if OpenAPI schema is invalid)
+- CI: ruff + mypy + pytest + `manage.py makemessages --check` (fails if any user-facing string is missing from the catalog) + `manage.py spectacular --validate` (fails if the OpenAPI schema is invalid)
+- **Schema-publish gate**: on every backend PR that touches API code, regenerate `schema.yml` and fail the build if the file in the working tree differs from the regenerated one. The frontend slice's CI will then take care of regenerating types from the published schema.
 
-**Frontend** (see §6.8 for full detail)
-- Vitest + React Testing Library; MSW for API mocking against the generated OpenAPI types
-- Playwright E2E against staging
-- ESLint + Prettier + tsc --noEmit
-- Coverage gate starts at 70%
-
-**Cross-cutting CI gate**
-- Schema-drift check: re-run `spectacular`, diff against `web/src/api/schema.yml`, fail if different. Forces a single PR to update both sides.
-
-## 10. Seed data
+## 9. Seed data
 
 `python manage.py seed_demo` creates:
 - 1 admin, 2 consultants
@@ -647,17 +487,14 @@ fenabackend/
 
 Designed so later-slice specs (projects, time, tickets, invoicing) can be demonstrated against realistic data the moment they land.
 
-## 11. What this slice does NOT include
+## 10. What this slice does NOT include
 
-Backend modules: contracts, projects, tasks, time tracking, ticketing, invoicing, expenses, reporting, dashboards. Each gets its own spec → plan → implementation cycle.
+- **No frontend.** No React, no UI work. The companion frontend foundation slice (separate spec) builds the React + shadcn app on top of this API.
+- **No business modules.** Contracts, projects, tasks, time tracking, ticketing, invoicing, expenses, reporting, dashboards. Each gets its own spec → plan → implementation cycle.
 
-Frontend: only the staff and portal screens needed for the modules in this slice (auth flows, customer/contact CRUD, contact invite, activity timeline, audit log viewer, document upload/list, user/profile, theme). Module-specific screens (e.g., invoice editor, ticket inbox) are designed and built in their own slice alongside the backend module.
+## 11. Open items to revisit when later slices land
 
-## 12. Open items to revisit when later slices land
-
-- **Invoicing slice:** invoice numbering (Bokföringslagen — sequential, no gaps), credit notes, OCR reference / Bankgiro on PDF, SIE-4 export, late-payment interest, reverse VAT for EU B2B; invoice editor UI
-- **Time slice:** live timer vs manual entries; lock policy after invoicing; rate resolution order (entry > project > user); timesheet UI
-- **Tickets slice:** email-to-ticket pipeline; SLA tiers per contract type; ticket inbox UI
-- **Reporting slice:** CSV/Excel export; pre-computed vs on-demand; dashboard layouts (shadcn charts)
-- **Theming:** if/when FenaDigital brand guidelines land, swap `web/src/styles/tokens.css` accordingly
-- **Mobile:** the React app is responsive but not a PWA; revisit if a native-feeling mobile experience becomes important
+- **Invoicing slice:** invoice numbering (Bokföringslagen — sequential, no gaps), credit notes, OCR reference / Bankgiro on PDF, SIE-4 export, late-payment interest, reverse VAT for EU B2B
+- **Time slice:** live timer vs manual entries; lock policy after invoicing; rate resolution order (entry > project > user)
+- **Tickets slice:** email-to-ticket pipeline; SLA tiers per contract type
+- **Reporting slice:** CSV/Excel export; pre-computed vs on-demand
