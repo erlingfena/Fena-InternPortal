@@ -20,7 +20,7 @@
 | Auth | Session cookies (HttpOnly, Secure, SameSite=Lax) | No JWT in v1 |
 | 2FA | Required for admin, optional for consultant, off for customer | TOTP via django-two-factor-auth |
 | Customer onboarding | Invite-only (staff invites a Contact) | No public signup |
-| Language | English only | i18n framework not enabled in v1 |
+| Language | Swedish + English in v1 | Django i18n enabled; per-user and per-customer preference; `sv` default for new customers, `en` default for staff |
 | GDPR ↔ Bokföringslagen | Invoices snapshot billing data and are retained 7y; other PII anonymizable | `anonymized_at` on Customer/Contact |
 | Audit log | Hybrid: `django-simple-history` per model + `SecurityEvent` action log | |
 
@@ -86,7 +86,7 @@ User (apps/accounts/models.py)
 ├── is_active (bool)
 ├── hourly_rate (Decimal(8,2), nullable; consultants only)
 ├── contact (OneToOne Contact, nullable; required iff role='customer')
-├── language: 'en'    # reserved field for future i18n
+├── language: 'sv' | 'en'   # UI + outgoing email language for this user; default 'en' for staff, 'sv' for customer
 ├── notification_preferences (jsonb, default {})
 ├── password (hashed; Argon2id chain)
 ├── date_joined, last_login
@@ -169,6 +169,7 @@ Customer (apps/customers/models.py)
 ├── status: 'prospect'|'active'|'paused'|'churned'
 ├── default_currency = 'SEK'      # future-proofing; v1 always SEK
 ├── default_vat_rate = 25         # percent; overridable per invoice line later
+├── preferred_language: 'sv'|'en' # default 'sv'; used for invoice PDFs and customer-facing emails when no per-contact override
 ├── notes                         # internal-only free text
 ├── anonymized_at (nullable)
 ├── created_at, updated_at
@@ -359,6 +360,56 @@ NotificationLog (apps/notifications/models.py)
 - Filtering via `django-filter`; ordering via `?ordering=`
 - All write endpoints return the full mutated object
 
+### 5.7 Internationalization (sv / en)
+
+Django i18n is enabled in v1. Two languages are supported: Swedish (`sv`) and English (`en`).
+
+**Settings**
+
+```python
+USE_I18N = True
+LANGUAGE_CODE = "en"                       # fallback when no preference resolved
+LANGUAGES = [("sv", "Svenska"), ("en", "English")]
+LOCALE_PATHS = [BASE_DIR / "locale"]       # one shared message catalog
+MIDDLEWARE = [..., "django.middleware.locale.LocaleMiddleware", ...]
+```
+
+**Language resolution order** (per request, evaluated top-down, first match wins):
+
+1. Explicit `?lang=sv|en` query param (for one-off overrides; not persisted)
+2. Authenticated `request.user.language`
+3. `Accept-Language` request header
+4. `LANGUAGE_CODE` fallback (`en`)
+
+**For background tasks (Celery — no request context)**: the caller passes the language explicitly. The `notify(user, template, context)` helper resolves to `user.language` automatically. Customer-facing renders (invoice PDFs, ticket notifications) resolve to `customer.preferred_language` unless overridden.
+
+**Translation workflow**
+
+- All user-facing strings in Python wrapped in `gettext` / `gettext_lazy`: `from django.utils.translation import gettext_lazy as _`
+- All template strings use `{% load i18n %}` + `{% trans %}` / `{% blocktrans %}`
+- One catalog per language at `locale/<sv|en>/LC_MESSAGES/django.po`
+- `python manage.py makemessages -l sv -l en` to extract; `compilemessages` runs on container build
+- **CI gate:** `makemessages --check` fails the build if any string is missing a translation (prevents accidental English-only deploys)
+
+**Email templates**
+
+Email subjects + bodies live as Django templates and use `{% trans %}`. One template per channel; translations come from the .po files. Rendered HTML+text is then sent via Postmark as raw content (we do not use Postmark's hosted templates — keeping templates in the repo lets us version, test, and translate them in one place).
+
+**Invoice PDFs (referenced here so the invoicing slice inherits the convention)**
+
+WeasyPrint renders a Django template; locale is activated via `with translation.override(language):` around the render call. Currency formatting uses `babel` to produce Swedish-locale-formatted numbers (`1 234,56 kr`) when language is `sv`, and `1,234.56 SEK` when `en`.
+
+**What is NOT translated**
+
+- The Django admin UI itself stays in English (staff-facing internal tool; not worth maintaining two admin translations)
+- Database-stored content (customer notes, ticket bodies, etc.) is stored as authored; no on-the-fly translation
+- Log messages and Sentry events stay in English (for operator readability)
+
+**Testing**
+
+- `tests/test_i18n.py`: renders every email template in both `sv` and `en`, asserts no untranslated strings (`xgettext` leaves a marker), asserts critical fields (greeting, CTA, footer) differ between languages
+- Customer-facing API endpoints have one test per language confirming response messages localize correctly
+
 ---
 
 ## 6. Repo layout
@@ -371,6 +422,9 @@ fenabackend/
 ├── fly.toml
 ├── .env.example
 ├── manage.py
+├── locale/                       # gettext catalogs
+│   ├── sv/LC_MESSAGES/django.po
+│   └── en/LC_MESSAGES/django.po
 ├── config/
 │   ├── settings/{base,local,staging,production}.py
 │   ├── urls.py
@@ -401,13 +455,13 @@ fenabackend/
 - `pytest` + `pytest-django` + `factory_boy`
 - Per app: `tests/test_models.py`, `tests/test_api.py`, `tests/test_services.py`
 - Coverage gate starts at 70%, ratchet upward
-- CI: ruff + mypy + pytest
+- CI: ruff + mypy + pytest + `manage.py makemessages --check` (fails if any user-facing string is missing from the catalog)
 
 ## 9. Seed data
 
 `python manage.py seed_demo` creates:
 - 1 admin, 2 consultants
-- 5 Swedish-named customers, 2–3 contacts each, one with portal access
+- 5 Swedish-named customers, 2–3 contacts each, one with portal access; mix of `preferred_language` (3 × `sv`, 2 × `en`) so both i18n paths get exercised
 - ~12 months of Activity entries
 - 3–5 sample documents
 
